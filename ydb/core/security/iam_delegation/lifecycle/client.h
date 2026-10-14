@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/tx/iam_delegation/public/events.h>
+#include <ydb/core/security/iam_delegation/tablet/public/events.h>
 #include <ydb/library/actors/core/actor.h>
 
 namespace NKikimr::NIamDelegation {

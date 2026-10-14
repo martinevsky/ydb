@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ydb/core/base/events.h>
-#include <ydb/core/tx/iam_delegation/protos/iam_delegation.pb.h>
+#include <ydb/core/security/iam_delegation/tablet/protos/iam_delegation.pb.h>
 
 #include <ydb/library/actors/core/event_pb.h>
 

@@ -1,7 +1,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/security/iam_delegation_lifecycle/worker.h>
+#include <ydb/core/security/iam_delegation/lifecycle/worker.h>
 #include <ydb/core/base/iam_delegation.h>
-#include <ydb/core/tx/iam_delegation/ut/requests.h>
+#include <ydb/core/security/iam_delegation/tablet/ut/requests.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 

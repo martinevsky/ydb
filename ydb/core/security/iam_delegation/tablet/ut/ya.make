@@ -1,4 +1,4 @@
-UNITTEST_FOR(ydb/core/tx/iam_delegation)
+UNITTEST_FOR(ydb/core/security/iam_delegation/tablet)
 
 FORK_SUBTESTS()
 

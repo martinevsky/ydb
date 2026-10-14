@@ -1,6 +1,6 @@
-#include <ydb/core/security/iam_delegation_lifecycle/client.h>
-#include <ydb/core/security/iam_delegation_lifecycle/operations.h>
-#include <ydb/core/tx/iam_delegation/ut/requests.h>
+#include <ydb/core/security/iam_delegation/lifecycle/client.h>
+#include <ydb/core/security/iam_delegation/lifecycle/operations.h>
+#include <ydb/core/security/iam_delegation/tablet/ut/requests.h>
 
 namespace NKikimr::NIamDelegation::NTests {
 

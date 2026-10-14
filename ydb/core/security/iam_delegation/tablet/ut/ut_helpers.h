@@ -1,7 +1,7 @@
 #pragma once
 
-#include <ydb/core/tx/iam_delegation/iam_delegation.h>
-#include <ydb/core/tx/iam_delegation/public/events.h>
+#include <ydb/core/security/iam_delegation/tablet/iam_delegation.h>
+#include <ydb/core/security/iam_delegation/tablet/public/events.h>
 
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/tablet_helpers.h>

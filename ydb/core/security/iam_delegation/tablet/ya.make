@@ -4,7 +4,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/engine/minikql
     ydb/core/tablet_flat
-    ydb/core/tx/iam_delegation/public
+    ydb/core/security/iam_delegation/tablet/public
 )
 
 SRCS(

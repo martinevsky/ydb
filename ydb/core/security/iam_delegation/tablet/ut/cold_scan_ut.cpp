@@ -2,7 +2,7 @@
 
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
-#include <ydb/core/tx/iam_delegation/schema.h>
+#include <ydb/core/security/iam_delegation/tablet/schema.h>
 
 #include <util/generic/set.h>
 #include <util/string/cast.h>

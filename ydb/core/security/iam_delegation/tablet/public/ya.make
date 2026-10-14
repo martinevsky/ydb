@@ -2,7 +2,7 @@ LIBRARY()
 
 PEERDIR(
     ydb/core/base
-    ydb/core/tx/iam_delegation/protos
+    ydb/core/security/iam_delegation/tablet/protos
     ydb/library/actors/core
 )
 

@@ -1,4 +1,4 @@
-UNITTEST_FOR(ydb/core/security/iam_delegation_lifecycle)
+UNITTEST_FOR(ydb/core/security/iam_delegation/lifecycle)
 
 FORK_SUBTESTS()
 SIZE(MEDIUM)
@@ -10,7 +10,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/testlib/default
-    ydb/core/tx/iam_delegation
+    ydb/core/security/iam_delegation/tablet
 )
 
 YQL_LAST_ABI_VERSION()

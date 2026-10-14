@@ -8,7 +8,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/base
-    ydb/core/tx/iam_delegation/public
+    ydb/core/security/iam_delegation/tablet/public
     ydb/core/tx/schemeshard
     ydb/core/tx/tx_proxy
     ydb/library/aclib
