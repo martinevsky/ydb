@@ -72,10 +72,9 @@ Y_UNIT_TEST_SUITE(TPlaintextGrpcDeadline) {
             }
         } mock;
         NActors::TTestActorRuntimeBase runtime(1, false);
-        runtime.AppendToLogSettings(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX, [](auto component) {
-            return NKikimrServices::EServiceKikimr_Name(static_cast<NKikimrServices::EServiceKikimr>(component));
-        });
         runtime.Initialize();
+        runtime.GetLogSettings(0)->Append(
+            NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX, NKikimrServices::EServiceKikimr_Name);
         const auto sender = runtime.AllocateEdgeActor();
         TPortManager ports;
         const TString endpoint = "127.0.0.1:" + ToString(ports.GetPort());
