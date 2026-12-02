@@ -18,6 +18,10 @@ inline IOutputStream& operator <<(IOutputStream& out, const NYdbGrpc::TGrpcStatu
 
 namespace NGrpcActorClient {
 
+inline std::shared_ptr<grpc::CallCredentials> MakeDeadlineCredentials(TMonotonic, std::shared_ptr<std::atomic_bool>) {
+    return {};
+}
+
 template <typename TGrpcService>
 class TGrpcServiceClient  {
     using TServiceConnection = NYdbGrpc::TServiceConnection<TGrpcService>;

@@ -3,6 +3,7 @@
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/library/testlib/service_mocks/operation_service_mock.h>
 #include <ydb/library/grpc/server/grpc_server.h>
+#include <ydb/library/grpc/actor_client/grpc_service_client.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <util/string/builder.h>
@@ -66,12 +67,41 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         const auto now = f.Runtime->GetActorSystem(0)->Monotonic();
         UNIT_ASSERT_VALUES_EQUAL(get(now), grpc::StatusCode::DEADLINE_EXCEEDED);
         UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(get(now + TDuration::Minutes(1)), grpc::StatusCode::OK);
-        UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 1u);
-        // gRPC rounds the timeout for transmission.
-        UNIT_ASSERT_LE(mock.RemainingSeconds.load(), 61);
-        UNIT_ASSERT_VALUES_EQUAL(get(now + TDuration::Hours(1)), grpc::StatusCode::OK);
-        UNIT_ASSERT_LE(mock.RemainingSeconds.load(), 121);
+        auto checkBudget = [&](TDuration callerBudget, TDuration expectedBudget) {
+            const auto start = TMonotonic::Now();
+            UNIT_ASSERT_VALUES_EQUAL(get(start + callerBudget), grpc::StatusCode::OK);
+            const auto elapsed = TMonotonic::Now() - start;
+            const auto remaining = mock.RemainingSeconds.load();
+            // The wire timeout is rounded and RemainingSeconds truncates fractional seconds.
+            UNIT_ASSERT_GE(remaining, i64((expectedBudget - elapsed).Seconds()) - 1);
+            UNIT_ASSERT_LE(remaining, i64(expectedBudget.Seconds()) + 1);
+        };
+        checkBudget(TDuration::Minutes(1), TDuration::Minutes(1));
+        checkBudget(TDuration::Hours(1), TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 2u);
+    }
+
+    Y_UNIT_TEST(CallerDeadlineIsCheckedBeforeSendingInitialMetadata) {
+        TOperationServiceMock mock;
+        grpc::ServerBuilder builder;
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(&mock);
+        auto server = builder.BuildAndStart();
+        UNIT_ASSERT(server);
+        using namespace yandex::cloud::priv::iam::v1;
+        auto stub = OperationService::NewStub(grpc::CreateChannel(
+            "127.0.0.1:" + ToString(port), grpc::InsecureChannelCredentials()));
+        grpc::ClientContext context;
+        // The transport still has time left when it is ready to send the request.
+        context.set_deadline(std::chrono::system_clock::now() + std::chrono::minutes(1));
+        auto expiredBeforeSend = std::make_shared<std::atomic_bool>(false);
+        context.set_credentials(NGrpcActorClient::MakeDeadlineCredentials(TMonotonic::Now(), expiredBeforeSend));
+        ydb::yc::priv::operation::Operation response;
+        const auto status = stub->Get(&context, {}, &response);
+        UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 0u);
+        UNIT_ASSERT(expiredBeforeSend->load());
+        UNIT_ASSERT(!status.ok());
     }
 
     Y_UNIT_TEST(GetOperation) {
