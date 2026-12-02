@@ -95,7 +95,7 @@ Y_UNIT_TEST_SUITE(TPlaintextGrpcDeadline) {
         UNIT_ASSERT(server);
         auto expired = runtime.GrabEdgeEvent<TEvents::TEvGetOperationResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
+        UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Status.GRpcStatusCode, int(grpc::StatusCode::DEADLINE_EXCEEDED));
         UNIT_ASSERT_STRING_CONTAINS(expired->Get()->Status.Msg, "before sending gRPC metadata");
 
         auto request = MakeHolder<TEvents::TEvGetOperationRequest>();
@@ -103,7 +103,7 @@ Y_UNIT_TEST_SUITE(TPlaintextGrpcDeadline) {
         runtime.Send(new IEventHandle(queued, sender, request.Release()));
         runtime.GrabEdgeEvent<NActors::TEvents::TEvWakeup>(sender);
         auto live = runtime.GrabEdgeEvent<TEvents::TEvGetOperationResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(live->Get()->Status.GRpcStatusCode, grpc::StatusCode::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(live->Get()->Status.GRpcStatusCode, int(grpc::StatusCode::UNAVAILABLE));
         UNIT_ASSERT_STRING_CONTAINS(live->Get()->Status.Msg, "server unavailable");
         UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 1u);
     }
