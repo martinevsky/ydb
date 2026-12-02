@@ -143,17 +143,8 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         } mock;
         TFixture f;
         const TString endpoint = "127.0.0.1:" + ToString(f.PortManager.GetPort());
-        using namespace NKikimr::NCertTestUtils;
-        const auto ca = GenerateCA(TProps::AsCA());
-        const auto cert = GenerateSignedCert(ca, TProps::AsServer());
-        grpc::SslServerCredentialsOptions ssl;
-        auto& keyPair = ssl.pem_key_cert_pairs.emplace_back();
-        keyPair.private_key = cert.PrivateKey;
-        keyPair.cert_chain = cert.Certificate;
-        auto credentials = grpc::SslServerCredentials(ssl);
+        auto credentials = grpc::InsecureServerCredentials();
         NCloud::TOperationServiceSettings settings(endpoint, "ydb-test");
-        settings.EnableSsl = true;
-        settings.CertificateRootCA = ca.Certificate;
         const auto queued = f.Runtime->Register(new TQueuedGetActor(settings));
         using TEvents = NCloud::TEvOperationService;
         f.Runtime->Send(new IEventHandle(queued, f.Sender, new TEvents::TEvGetOperationRequest()));

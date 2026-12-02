@@ -25,7 +25,7 @@ class TOperationService : public NActors::TActor<TOperationService>, public NAct
     };
 
     void Handle(TEvOperationService::TEvGetOperationRequest::TPtr& ev) {
-        const auto deadline = Min(ev->Get()->Deadline, TMonotonic::Now() + TDuration::Seconds(1));
+        const auto deadline = ev->Get()->Deadline;
         MakeCall<TGetOperationRequest>(std::move(ev), deadline);
     }
 
