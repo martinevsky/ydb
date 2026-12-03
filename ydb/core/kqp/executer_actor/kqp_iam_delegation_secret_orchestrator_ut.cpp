@@ -772,6 +772,48 @@ Y_UNIT_TEST(LongLivedProviderReadsAlteredBindingAndRejectsLaterAclLoss) {
         f.Runtime.Send(new IEventHandle(replacement, {}, new TEvents::TEvPoison));
     }
 
+    Y_UNIT_TEST(CreateReadsBackCommittedSetupAfterLostAcknowledgement) {
+        TOrchestratorFixture f;
+        const auto creating = f.Start(f.Operation());
+        auto submit = f.Take(f.Submissions);
+        const auto id = submit->Get<TEvIamDelegation::TEvSubmitDelegationOperation>()->RequestId;
+        const TString remoteId = "accepted-before-lost-reply";
+        bool lostReply = false;
+        f.Intercept = [&](auto& event) {
+            if (!lostReply && event->Sender == f.TabletActor
+                && event->GetTypeRewrite() == TEvIamDelegationTablet::TEvResponse::EventType) {
+                const auto& reply = event->template Get<TEvIamDelegationTablet::TEvResponse>()->Record;
+                const auto& saved = reply.GetDelegation();
+                if (reply.GetStatus() == P::SUCCESS && saved.GetOperationId() == id
+                    && saved.GetSetupState() == P::SETUP_UNKNOWN && saved.GetSetupOperationId() == remoteId) {
+                    // The tablet sends this reply after commit. Let the request actor time out.
+                    lostReply = true;
+                    return EAction::DROP;
+                }
+            }
+            return EAction::PROCESS;
+        };
+        f.Commands.clear();
+        f.ReplyIam(*submit, EDelegationOperationOutcome::Accepted, remoteId);
+        f.Until([&] { return !f.Polls.empty() || creating.Future.HasValue(); });
+        UNIT_ASSERT(lostReply);
+        UNIT_ASSERT_C(!f.Polls.empty(), "CREATE finished before polling the committed setup operation");
+        size_t writes = 0;
+        size_t reads = 0;
+        for (const auto& command : f.Commands) {
+            writes += command.GetSetSetupResult().GetOperationId() == id;
+            reads += command.GetGetDelegation().GetOperationId() == id;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(writes, 1);
+        UNIT_ASSERT_VALUES_EQUAL(reads, 1);
+        auto poll = f.Take(f.Polls);
+        UNIT_ASSERT_VALUES_EQUAL(poll->Get<TEvIamDelegation::TEvPollDelegationOperation>()->OperationId, remoteId);
+        f.ReplyIam(*poll, EDelegationOperationOutcome::Succeeded, remoteId);
+        const auto result = f.Finish(creating);
+        UNIT_ASSERT_C(result.Success(), result.Issues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(f.SetupBindings.size(), 1);
+    }
+
     Y_UNIT_TEST(CancelledStatementLeavesAcceptedSetupReceiptForRecovery) {
         TOrchestratorFixture f;
         const auto creating = f.Start(f.Operation());
