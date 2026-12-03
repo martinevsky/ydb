@@ -99,12 +99,12 @@ private:
     void HandleSetup(TEvIamDelegation::TEvSetupDelegation::TPtr ev) {
         const TActorId replyTo = ev->Sender;
         const ui64 cookie = ev->Cookie;
-        const TDelegationSpec spec = ev->Get()->Spec;
-        const TString subject = ev->Get()->SubjectId;
+        const TDelegationSpec spec = std::move(ev->Get()->Spec);
+        TString subject = std::move(ev->Get()->SubjectId);
         ev.Reset();
 
         YDB_LOG_INFO("SetupDelegation", {"spec", spec.ToString()}, {"subjectId", subject});
-        TDelegationResult result = co_await Run(spec, subject, ECall::Setup);
+        TDelegationResult result = co_await Run(spec, std::move(subject), ECall::Setup);
         if (result.IsSuccess()) {
             YDB_LOG_INFO("SetupDelegation done", {"spec", spec.ToString()});
         } else {
@@ -117,7 +117,7 @@ private:
     void HandleRevoke(TEvIamDelegation::TEvRevokeDelegation::TPtr ev) {
         const TActorId replyTo = ev->Sender;
         const ui64 cookie = ev->Cookie;
-        const TDelegationSpec spec = ev->Get()->Spec;
+        const TDelegationSpec spec = std::move(ev->Get()->Spec);
         ev.Reset();
 
         YDB_LOG_INFO("RevokeDelegation", {"spec", spec.ToString()});
@@ -157,7 +157,8 @@ private:
         });
         // Re-read after cooldown to observe token rotation. Local credential
         // failures do not assert an IAM service outage.
-        request->Token = co_await GetIamCallToken(Credentials, admission.GetDeadline());
+        const TString token = co_await GetIamCallToken(Credentials, admission.GetDeadline());
+        request->Token = token;
         request->RequestId = CreateGuidAsString();
         const auto responseDeadline = Min(admission.GetDeadline(), Now() + Settings.RequestTimeout + TDuration::Seconds(1));
         request->Deadline = responseDeadline;
@@ -172,14 +173,15 @@ private:
         if (!response) {
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM response was not received; outcome is unknown";
         }
-        if ((*response)->GetTypeRewrite() == TEvents::TEvUndelivered::EventType) {
+        IEventHandle& handle = **response;
+        if (handle.GetTypeRewrite() == TEvents::TEvUndelivered::EventType) {
             throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "IAM client is unavailable; outcome is unknown";
         }
-        if ((*response)->GetTypeRewrite() != TResponse::EventType) {
+        if (handle.GetTypeRewrite() != TResponse::EventType) {
             throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "Unexpected IAM response; outcome is unknown";
         }
-        typename TResponse::TPtr typed(reinterpret_cast<TEventHandle<TResponse>*>(response->Release()));
-        const auto& status = typed->Get()->Status;
+        auto* reply = handle.Get<TResponse>();
+        const auto& status = reply->Status;
         const auto health = IamServiceHealth(status);
         std::move(abandon).Drop();
         if (health == EIamServiceHealth::Healthy) {
@@ -194,15 +196,17 @@ private:
             if (operationId.empty() && call == ECall::Revoke && IsDelegationReferenceNotFound(status)) {
                 co_return std::nullopt;
             }
+            const bool retryWithNewToken = !operationId.empty() && health == EIamServiceHealth::CredentialsRejected
+                && !Credentials.Token.empty() && Credentials.Token != token;
             throw TIamCallError(MapGrpcStatus(status.GRpcStatusCode),
-                    IsRetryableGrpcStatus(status) ? EIamFailureKind::Transient : EIamFailureKind::Permanent)
+                    (IsRetryableGrpcStatus(status) || retryWithNewToken) ? EIamFailureKind::Transient : EIamFailureKind::Permanent)
                 << "IAM request failed with gRPC status " << status.GRpcStatusCode << ExplainIamFailure(status, method);
         }
-        const auto& operation = typed->Get()->Response;
+        auto& operation = reply->Response;
         if (operation.id().empty() || (!operationId.empty() && operation.id() != operationId)) {
             throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "IAM returned a missing or mismatched operation ID; outcome is unknown";
         }
-        co_return operation;
+        co_return std::move(operation);
     }
 
     template<class TRequestProto>
@@ -217,7 +221,7 @@ private:
         proto.set_with_references(false);
     }
 
-    async<TDelegationResult> Run(TDelegationSpec spec, TString subject, ECall call) {
+    async<TDelegationResult> Run(const TDelegationSpec& spec, TString subject, ECall call) {
         try {
             if (spec.ServiceAccountId.empty() || spec.CloudId.empty() || spec.ReferrerId.empty()
                     || (call == ECall::Setup && subject.empty())) {
@@ -261,6 +265,9 @@ private:
                 }
             }
             if (operation->has_error()) {
+                if (call == ECall::Revoke && IsDelegationReferenceNotFound(operation->error())) {
+                    co_return TDelegationResult::Success();
+                }
                 if (operation->error().code() == grpc::StatusCode::OK) {
                     throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "IAM returned a success-coded operation error; outcome is unknown";
                 }
