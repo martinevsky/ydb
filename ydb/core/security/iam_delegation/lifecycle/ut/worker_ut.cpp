@@ -528,6 +528,58 @@ Y_UNIT_TEST_SUITE(IamDelegationRecoveryWorker) {
         UNIT_ASSERT_VALUES_EQUAL(f.SubmissionCount, 1);
     }
 
+    Y_UNIT_TEST(AcceptedSetupReceiptSurvivesUnavailableTablet) {
+        TWorkerFixture f;
+        f.Tablet.Call(RegisterRequest(DatabaseIdentity()));
+        auto stage = StageCreateRequest();
+        stage.MutableStage()->SetSubjectId("original-cloud-subject");
+        const auto staged = f.Tablet.Call(std::move(stage)).GetDelegation();
+        const auto bound = f.Tablet.Call(BindRequest(staged)).GetDelegation();
+        f.Start();
+        auto describe = f.Take(f.Descriptions);
+        f.ReplySchema(*describe, TWorkerFixture::MatchingSchema(bound));
+        auto submit = f.Take(f.Submissions);
+        UNIT_ASSERT(submit->Get<TEvIamDelegation::TEvSubmitDelegationOperation>()->Kind == EDelegationOperationKind::Setup);
+
+        size_t failedWrites = 0;
+        size_t failedReads = 0;
+        const auto claims = f.Claims;
+        {
+            auto outage = f.Runtime.AddObserver<TEvIamDelegationTablet::TEvRequest>([&](auto& event) {
+                if (event->GetRecipientRewrite() != f.Tablet.TabletActor()) {
+                    return;
+                }
+                const auto& request = event->Get()->Record;
+                if (request.HasSetSetupResult()) {
+                    ++failedWrites;
+                } else if (request.HasGetDelegation()) {
+                    ++failedReads;
+                } else {
+                    return;
+                }
+                auto response = MakeHolder<TEvIamDelegationTablet::TEvResponse>();
+                response->Record.SetStatus(NProto::STATUS_UNSPECIFIED);
+                f.Runtime.Send(new IEventHandle(event->Sender, f.Tablet.TabletActor(),
+                    response.Release(), 0, event->Cookie));
+                event.Reset(); // request never committed
+            });
+            f.ReplyIam(*submit, EDelegationOperationOutcome::Accepted, "returned-setup-id");
+            f.Until([&] { return failedWrites && failedReads && f.Claims > claims; });
+            f.Stop();
+        }
+        f.Until([&] { return f.LastDelegations["create-1"].GetSetupOperationId() == "returned-setup-id"; });
+        f.Tablet.Reboot();
+        f.Start();
+        auto poll = f.Take(f.Polls);
+        UNIT_ASSERT_VALUES_EQUAL(poll->Get<TEvIamDelegation::TEvPollDelegationOperation>()->OperationId, "returned-setup-id");
+        f.ReplyIam(*poll, EDelegationOperationOutcome::Succeeded, "returned-setup-id");
+        describe = f.Take(f.Descriptions);
+        f.ReplySchema(*describe, TWorkerFixture::MatchingSchema(bound));
+        f.WaitState("create-1", NProto::ACTIVE);
+        UNIT_ASSERT_VALUES_EQUAL(f.SubmissionCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.PollCount, 1);
+    }
+
     Y_UNIT_TEST(SetupStartRaceAndUnknownOutcomeNeverResubmit) {
         TWorkerFixture f;
         f.Tablet.Call(RegisterRequest(DatabaseIdentity()));
