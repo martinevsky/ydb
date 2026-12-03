@@ -143,34 +143,7 @@ private:
         const auto result = co_await CallIamOperation(new TEvIamDelegation::TEvSubmitDelegationOperation(
             EDelegationOperationKind::Setup, ToIamBinding(delegation.GetBinding()),
             delegation.GetSubjectId(), delegation.GetOperationId()));
-        // DROP can change the revision while IAM is running. Retry persisting the
-        // result against fresh durable state, never the external mutation itself.
-        for (ui32 attempt = 0; attempt < 3; ++attempt) {
-            P::TRequest update;
-            auto* setup = update.MutableSetSetupResult();
-            setup->SetOperationId(delegation.GetOperationId());
-            setup->SetExpectedRevision(delegation.GetRevision());
-            setup->SetOutcome(result.Outcome == EDelegationOperationOutcome::Succeeded ? P::SETUP_SUCCEEDED
-                : result.Outcome == EDelegationOperationOutcome::Failed ? P::SETUP_FAILED : P::SETUP_UNKNOWN);
-            setup->SetSetupOperationId(result.OperationId);
-            if (result.Outcome == EDelegationOperationOutcome::Failed) {
-                *setup->MutableSetupFailure() = MakeSetupFailure(result);
-            }
-            const auto saved = co_await CallIamDelegationTablet(TabletId, std::move(update));
-            if (saved.GetStatus() == P::SUCCESS) {
-                co_return;
-            }
-            P::TRequest read;
-            read.MutableGetDelegation()->SetOperationId(delegation.GetOperationId());
-            const auto current = co_await CallIamDelegationTablet(TabletId, std::move(read));
-            if (current.GetStatus() != P::SUCCESS) {
-                co_return;
-            }
-            delegation = current.GetDelegation();
-            if (delegation.GetSetupState() == P::SETUP_SUCCEEDED || delegation.GetSetupState() == P::SETUP_FAILED) {
-                co_return;
-            }
-        }
+        PublishIamSetupResult(TabletId, delegation, result);
     }
 
     async<void> DropFailedCreateShell(const P::TDelegation& delegation,

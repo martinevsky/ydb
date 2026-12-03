@@ -16,6 +16,38 @@ enum class ECrashPoint {
     ResponseLost,
 };
 
+// Rejects publication and its verification read at tablet ingress, before
+// either can reach a transaction. Other operations continue to use the tablet.
+class TSetupResultOutage {
+public:
+    TSetupResultOutage(TTestActorRuntimeBase& runtime, TActorId tablet)
+        : Observer(runtime.AddObserver<TEvIamDelegationTablet::TEvRequest>([this, &runtime, tablet](auto& event) {
+            if (event->GetRecipientRewrite() != tablet) {
+                return;
+            }
+            const auto& request = event->Get()->Record;
+            if (request.HasSetSetupResult()) {
+                RejectedWrite = true;
+            } else if (request.HasGetDelegation()) {
+                RejectedRead = true;
+            } else {
+                return;
+            }
+            auto reply = MakeHolder<TEvIamDelegationTablet::TEvResponse>();
+            reply->Record.SetStatus(NKikimrIamDelegation::STATUS_UNSPECIFIED);
+            runtime.Send(new IEventHandle(event->Sender, tablet, reply.Release(), 0, event->Cookie));
+            event.Reset();
+        }))
+    {}
+
+    bool RejectedWriteAndRead() const { return RejectedWrite && RejectedRead; }
+
+private:
+    bool RejectedWrite = false;
+    bool RejectedRead = false;
+    TTestActorRuntimeBase::TEventObserverHolder Observer;
+};
+
 class TTestContext {
 public:
     static constexpr ui64 TabletId = MakeTabletID(false, 1);

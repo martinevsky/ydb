@@ -28,7 +28,6 @@ struct TIamDelegationSecretOperation {
 
 // Schema stores an immutable locator. All mutable lifecycle state and cleanup
 // obligations are committed in the independent tablet before contacting IAM.
-NActors::IActor* CreateIamDelegationSecretCreator(TIamDelegationSecretOperation op);
-NActors::IActor* CreateIamDelegationSecretAlterer(TIamDelegationSecretOperation op);
+NActors::IActor* CreateIamDelegationSecretOrchestrator(TIamDelegationSecretOperation op);
 
 } // namespace NKikimr::NKqp

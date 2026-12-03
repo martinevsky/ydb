@@ -30,8 +30,6 @@
 #include <util/generic/guid.h>
 #include <util/string/printf.h>
 
-#include <concepts>
-
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IAM_DELEGATION
 
 namespace NKikimr::NKqp {
@@ -89,22 +87,12 @@ TGenericResult MakeSuccess() {
     return result;
 }
 
-// Building blocks shared by the two operations. Every method is a nested coroutine and keeps its data in
-// its frame; the actor itself owns only the pending scheme request and the promise.
-template <class TDerived>
-class TDelegationSecretActorBase : public TActorBootstrapped<TDerived>, public IActorExceptionHandler {
+class TDelegationSecretActor final : public TActorBootstrapped<TDelegationSecretActor>, public IActorExceptionHandler {
 public:
-    using TBase = TActorBootstrapped<TDerived>;
-    using TThis = TDerived;
-
-    explicit TDelegationSecretActorBase(TIamDelegationSecretOperation op)
+    explicit TDelegationSecretActor(TIamDelegationSecretOperation op)
         : Op(std::move(op))
-        , RequestTemplate(Op.Request->Record) // the follow-up scheme requests carry the same database, token and flags
-    {
-        static_assert(std::derived_from<TDerived, TDelegationSecretActorBase>, "TDerived must derive from TDelegationSecretActorBase<TDerived>");
-        static_assert(requires (TDerived& derived) { { derived.Run() } -> std::same_as<async<TGenericResult>>; },
-            "TDerived must provide async<TGenericResult> Run()");
-    }
+        , RequestTemplate(Op.Request->Record)
+    {}
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::IAM_DELEGATION_SECRET_ORCHESTRATOR;
@@ -112,18 +100,28 @@ public:
 
     // top-level coroutine: runs the operation, completes the promise, dies
     void Bootstrap() {
-        this->Become(&TDelegationSecretActorBase::StateWork);
+        Become(&TDelegationSecretActor::StateWork);
         TGenericResult result;
         try {
-            result = co_await static_cast<TDerived*>(this)->Run();
+            switch (ModifyScheme().GetOperationType()) {
+                case NKikimrSchemeOp::ESchemeOpCreateSecret:
+                    result = co_await RunCreate();
+                    break;
+                case NKikimrSchemeOp::ESchemeOpAlterSecret:
+                    result = co_await RunAlter();
+                    break;
+                default:
+                    result = MakeError(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected IAM delegation schema operation");
+                    break;
+            }
         } catch (const TOrchestrationError& e) {
             result = MakeError(e.Status, e.what());
         } catch (const std::exception& e) {
             result = MakeError(Ydb::StatusIds::INTERNAL_ERROR, TStringBuilder() << "IAM delegation secret operation failed: " << e.what());
         }
         Op.Promise.SetValue(std::move(result));
-        this->Become(&TDelegationSecretActorBase::StateDying);
-        this->PassAway();
+        Become(&TDelegationSecretActor::StateDying);
+        PassAway();
     }
 
     STRICT_STFUNC(StateWork,
@@ -144,19 +142,19 @@ public:
         Y_UNUSED(ev); // PassAway unregisters the actor only when its coroutine tasks have unwound; events arriving meanwhile are dropped
     }
 
-    // An exception outside the coroutine of Run (Bootstrap catches those): the executer still waits for the promise.
+    // An exception outside the operation coroutine: the executer still waits for the promise.
     using IActorExceptionHandler::OnUnhandledException;
     bool OnUnhandledException(const std::exception& e) override {
         YDB_LOG_ERROR("Unhandled exception in the IAM delegation secret orchestrator", {"database", Op.Database}, {"exception", e.what()});
         if (!Op.Promise.HasValue()) {
             Op.Promise.SetValue(MakeError(Ydb::StatusIds::INTERNAL_ERROR, TStringBuilder() << "IAM delegation secret operation failed: " << e.what()));
         }
-        this->Become(&TDelegationSecretActorBase::StateDying);
-        this->PassAway();
+        Become(&TDelegationSecretActor::StateDying);
+        PassAway();
         return true;
     }
 
-protected:
+private:
     // The executer waits for the promise: a cancelled operation must complete it rather than leave it hanging.
     // The independent tablet retains every delegation that may have reached IAM.
     void BeginShutdown() {
@@ -164,8 +162,8 @@ protected:
             YDB_LOG_WARN("Cancelled while in flight", {"database", Op.Database});
             Op.Promise.SetValue(MakeError(Ydb::StatusIds::CANCELLED, "IAM delegation secret operation was cancelled"));
         }
-        this->Become(&TDelegationSecretActorBase::StateDying);
-        this->PassAway();
+        Become(&TDelegationSecretActor::StateDying);
+        PassAway();
     }
 
     NKikimrSchemeOp::TModifyScheme& ModifyScheme() {
@@ -240,7 +238,7 @@ protected:
     }
 
     async<NSchemeCache::TSchemeCacheNavigate::TEntry> Navigate(TString path, ui32 access = NACLib::DescribeSchema) {
-        auto ev = co_await WithTimeout(Op.Timeouts.Navigate, &TDelegationSecretActorBase::NavigateRequest, this, path, access);
+        auto ev = co_await WithTimeout(Op.Timeouts.Navigate, &TDelegationSecretActor::NavigateRequest, this, path, access);
         if (!ev) {
             throw TOrchestrationError(Ydb::StatusIds::UNAVAILABLE) << "timeout while resolving " << path;
         }
@@ -260,7 +258,7 @@ protected:
     // before returning an existence result or admitting lifecycle work.
     // The authenticated schema proposal rechecks ACL and path identity.
     async<TExistingSecret> DescribeCreateMetadata(TString path) {
-        const auto reply = co_await WithTimeout(Op.Timeouts.Navigate, &TDelegationSecretActorBase::DescribeCreateMetadataRequest, this, path);
+        const auto reply = co_await WithTimeout(Op.Timeouts.Navigate, &TDelegationSecretActor::DescribeCreateMetadataRequest, this, path);
         if (!reply) {
             throw TOrchestrationError(Ydb::StatusIds::UNAVAILABLE) << "Cannot describe " << path;
         }
@@ -314,7 +312,7 @@ protected:
 
     async<bool> SecretExists(TString path) {
         const auto reply = co_await WithTimeout(Op.Timeouts.Navigate,
-            &TDelegationSecretActorBase::ProbeSecretExistenceRequest, this, path);
+            &TDelegationSecretActor::ProbeSecretExistenceRequest, this, path);
         if (!reply) {
             throw TOrchestrationError(Ydb::StatusIds::UNAVAILABLE) << "timeout while resolving " << path;
         }
@@ -441,12 +439,12 @@ protected:
         const ui64 cookie = AllocateWaitCookie();
         auto promise = NThreading::NewPromise<TGenericResult>();
         auto* actorSystem = TActivationContext::ActorSystem();
-        const TActorId selfId = this->SelfId();
+        const TActorId selfId = SelfId();
         promise.GetFuture().Subscribe([actorSystem, selfId, cookie](const NThreading::TFuture<TGenericResult>& future) {
             actorSystem->Send(new IEventHandle(selfId, selfId, new TEvPrivate::TEvSchemeOpDone(future.GetValue()), 0, cookie));
         });
-        this->RegisterWithSameMailbox(new TSchemeOpRequestHandler(request.Release(), promise, failedOnAlreadyExists, successOnNotExist, NWilson::TTraceId{}, txProxy));
-        auto ev = co_await WithTimeout(TDuration::Minutes(5), &TDelegationSecretActorBase::WaitScheme, this, cookie);
+        RegisterWithSameMailbox(new TSchemeOpRequestHandler(request.Release(), promise, failedOnAlreadyExists, successOnNotExist, NWilson::TTraceId{}, txProxy));
+        auto ev = co_await WithTimeout(TDuration::Minutes(5), &TDelegationSecretActor::WaitScheme, this, cookie);
         if (!ev) {
             co_return MakeError(Ydb::StatusIds::UNAVAILABLE, "Scheme operation timed out; its outcome is unknown");
         }
@@ -514,28 +512,22 @@ protected:
         condition->SetPathVersion(schema.Self.GetPathVersion());
     }
 
-    async<P::TDelegation> SaveSetup(P::TDelegation delegation, const TDelegationOperationResult& result) {
-        for (ui32 attempt = 0; attempt < 3; ++attempt) {
-            P::TRequest update;
-            auto* setup = update.MutableSetSetupResult();
-            setup->SetOperationId(delegation.GetOperationId());
-            setup->SetExpectedRevision(delegation.GetRevision());
-            setup->SetOutcome(result.Outcome == EDelegationOperationOutcome::Succeeded ? P::SETUP_SUCCEEDED
-                : result.Outcome == EDelegationOperationOutcome::Failed ? P::SETUP_FAILED : P::SETUP_UNKNOWN);
-            setup->SetSetupOperationId(result.OperationId);
-            if (result.Outcome == EDelegationOperationOutcome::Failed) {
-                *setup->MutableSetupFailure() = MakeSetupFailure(result);
-            }
-            const auto saved = co_await CallIamDelegationTablet(TabletId, std::move(update));
-            if (saved.GetStatus() == P::SUCCESS) {
-                co_return saved.GetDelegation();
-            }
-            delegation = (co_await ReadOperation(delegation.GetOperationId())).GetDelegation();
-            if (delegation.GetSetupState() == P::SETUP_SUCCEEDED || delegation.GetSetupState() == P::SETUP_FAILED) {
-                co_return delegation;
-            }
+    async<P::TDelegation> SaveSetup(const P::TDelegation& delegation, const TDelegationOperationResult& result) {
+        const auto cookie = AllocateWaitCookie();
+        PublishIamSetupResult(TabletId, delegation, result, cookie);
+        auto reply = co_await WithTimeout(TDuration::Minutes(1), [](ui64 cookie) -> async<TEvIamDelegationTablet::TEvResponse::TPtr> {
+            co_return co_await ActorWaitForEvent<TEvIamDelegationTablet::TEvResponse>(cookie);
+        }, cookie);
+        if (!reply) {
+            throw TOrchestrationError(Ydb::StatusIds::UNAVAILABLE) << "IAM setup outcome is still being persisted";
         }
-        throw TOrchestrationError(Ydb::StatusIds::UNAVAILABLE) << "Cannot persist IAM setup outcome; retry after recovery";
+        auto& response = (*reply)->Get()->Record;
+        if (response.GetStatus() != P::SUCCESS) {
+            throw TOrchestrationError(response.GetStatus() == P::CONFLICT || response.GetStatus() == P::PRECONDITION_FAILED
+                ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::UNAVAILABLE)
+                << "Cannot persist IAM setup outcome: " << response.GetError();
+        }
+        co_return std::move(*response.MutableDelegation());
     }
 
     async<TGenericResult> SetupAndPromote(P::TDelegation delegation, const TString& subject) {
@@ -734,11 +726,11 @@ protected:
         const auto databaseId = database.Attributes.find("database_id");
         identity->SetDatabaseId(databaseId == database.Attributes.end() || databaseId->second.empty() ? incarnation : databaseId->second);
         co_await Tablet(std::move(registration));
-        auto allocated = co_await WithTimeout(TDuration::Seconds(30), &TDelegationSecretActorBase::AllocateTransaction, this);
+        auto allocated = co_await WithTimeout(TDuration::Seconds(30), &TDelegationSecretActor::AllocateTransaction, this);
         if (!allocated || (*allocated)->GetTypeRewrite() != TEvTxUserProxy::TEvAllocateTxIdResult::EventType) {
             throw TOrchestrationError(Ydb::StatusIds::UNAVAILABLE) << "Cannot allocate schema transaction ID";
         }
-        auto allocation = THolder<TEvTxUserProxy::TEvAllocateTxIdResult>((*allocated)->template Release<TEvTxUserProxy::TEvAllocateTxIdResult>().Release());
+        auto allocation = THolder<TEvTxUserProxy::TEvAllocateTxIdResult>((*allocated)->Release<TEvTxUserProxy::TEvAllocateTxIdResult>().Release());
         const ui64 txId = allocation->TxId;
         const TString operationId = CreateGuidAsString();
         P::TRequest stage;
@@ -769,7 +761,7 @@ protected:
         auto delegation = (co_await Tablet(std::move(stage))).GetDelegation();
         auto request = MakeIamDelegationSchemaCreate(delegation, TabletId);
         request->Record.SetPeerName(TakeRequest()->Record.GetPeerName());
-        const auto proxy = this->Register(CreateIamDelegationSchemaProxy(txId, std::move(allocation)));
+        const auto proxy = Register(CreateIamDelegationSchemaProxy(txId, std::move(allocation)));
         auto result = co_await RunSchemeOp(std::move(request), true, false, proxy);
         // Check parent before child. A reply alone cannot fence another copy
         // submitted by recovery or an earlier delayed transport attempt.
@@ -852,18 +844,6 @@ protected:
     ui64 TabletId = 0;
 };
 
-class TCreator : public TDelegationSecretActorBase<TCreator> {
-public:
-    using TDelegationSecretActorBase::TDelegationSecretActorBase;
-    async<TGenericResult> Run() { co_return co_await RunCreate(); }
-};
-
-class TAlterer : public TDelegationSecretActorBase<TAlterer> {
-public:
-    using TDelegationSecretActorBase::TDelegationSecretActorBase;
-    async<TGenericResult> Run() { co_return co_await RunAlter(); }
-};
-
 } // namespace
 
 TString NewReferrerId() {
@@ -887,11 +867,8 @@ TMaybe<TString> ExtractCloudSubjectId(const NACLib::TUserToken& userToken, TStri
     return subject;
 }
 
-IActor* CreateIamDelegationSecretCreator(TIamDelegationSecretOperation op) {
-    return new TCreator(std::move(op));
-}
-IActor* CreateIamDelegationSecretAlterer(TIamDelegationSecretOperation op) {
-    return new TAlterer(std::move(op));
+IActor* CreateIamDelegationSecretOrchestrator(TIamDelegationSecretOperation op) {
+    return new TDelegationSecretActor(std::move(op));
 }
 
 } // namespace NKikimr::NKqp

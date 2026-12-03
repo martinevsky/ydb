@@ -274,10 +274,7 @@ public:
 
     TRunning Start(TIamDelegationSecretOperation op) {
         auto future = op.Promise.GetFuture();
-        const auto type = op.Request->Record.GetTransaction().GetModifyScheme().GetOperationType();
-        UNIT_ASSERT(type == NKikimrSchemeOp::ESchemeOpCreateSecret || type == NKikimrSchemeOp::ESchemeOpAlterSecret);
-        const auto actor = Runtime.Register(type == NKikimrSchemeOp::ESchemeOpAlterSecret
-            ? CreateIamDelegationSecretAlterer(std::move(op)) : CreateIamDelegationSecretCreator(std::move(op)));
+        const auto actor = Runtime.Register(CreateIamDelegationSecretOrchestrator(std::move(op)));
         Runtime.EnableScheduleForActor(actor);
         return {actor, future};
     }
@@ -773,6 +770,31 @@ Y_UNIT_TEST(LongLivedProviderReadsAlteredBindingAndRejectsLaterAclLoss) {
         f.Until([&] { return f.ObservedDelegations[id].GetState() == P::REVOKED; });
         UNIT_ASSERT_VALUES_EQUAL(f.Delegation(id).GetDelegation().GetCleanupQueuedAtUs(), retained.GetCleanupQueuedAtUs());
         f.Runtime.Send(new IEventHandle(replacement, {}, new TEvents::TEvPoison));
+    }
+
+    Y_UNIT_TEST(CancelledStatementLeavesAcceptedSetupReceiptForRecovery) {
+        TOrchestratorFixture f;
+        const auto creating = f.Start(f.Operation());
+        auto submit = f.Take(f.Submissions);
+        const auto id = submit->Get<TEvIamDelegation::TEvSubmitDelegationOperation>()->RequestId;
+
+        {
+            NIamDelegation::NTests::TSetupResultOutage outage(f.Runtime, f.TabletActor);
+            f.ReplyIam(*submit, EDelegationOperationOutcome::Accepted, "returned-operation");
+            f.Until([&] { return outage.RejectedWriteAndRead(); });
+            f.Runtime.Send(new IEventHandle(creating.Actor, {}, new TEvents::TEvPoison));
+            UNIT_ASSERT(!f.Finish(creating).Success());
+        }
+
+        f.Until([&] { return f.ObservedDelegations[id].GetSetupOperationId() == "returned-operation"; });
+        f.StartWorker();
+        auto poll = f.Take(f.Polls);
+        UNIT_ASSERT_VALUES_EQUAL(poll->Get<TEvIamDelegation::TEvPollDelegationOperation>()->OperationId, "returned-operation");
+        f.ReplyIam(*poll, EDelegationOperationOutcome::Succeeded, "returned-operation");
+        f.Until([&] { return f.ObservedDelegations[id].GetState() == P::ACTIVE; });
+        UNIT_ASSERT_VALUES_EQUAL(f.Delegation(id).GetSecret().GetCurrentOperationId(), id);
+        UNIT_ASSERT_VALUES_EQUAL(f.SetupBindings.size(), 1);
+        UNIT_ASSERT(f.Polls.empty());
     }
 
     Y_UNIT_TEST(CoordinatorOwnedSubmissionRefusalPersistsSafeDetails) {

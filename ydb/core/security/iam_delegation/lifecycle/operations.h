@@ -11,6 +11,11 @@
 
 namespace NKikimr::NIamDelegation {
 
+// Hands the sanitized receipt to an independent actor before the caller can be
+// cancelled. A nonzero cookie requests the final tablet response.
+void PublishIamSetupResult(ui64 tabletId, const NKikimrIamDelegation::TDelegation& delegation,
+    const TDelegationOperationResult& result, ui64 replyCookie = 0);
+
 inline TDelegationBinding ToIamBinding(const NKikimrIamDelegation::TIamBinding& saved) {
     return {
         .ServiceAccountId = saved.GetServiceAccountId(),

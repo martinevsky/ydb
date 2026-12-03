@@ -3,6 +3,7 @@ LIBRARY()
 SRCS(
     client.cpp
     schema.cpp
+    setup_result.cpp
     worker.cpp
 )
 

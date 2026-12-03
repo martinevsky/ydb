@@ -684,7 +684,7 @@ public:
                 auto modifyScheme = schemeOp.GetCreateSecret();
                 if (modifyScheme.GetCreateSecret().HasIamDelegation()) {
                     ev->Record.MutableTransaction()->MutableModifyScheme()->CopyFrom(modifyScheme);
-                    return StartIamDelegationSecretOrchestrator(std::move(ev), &CreateIamDelegationSecretCreator);
+                    return StartIamDelegationSecretOrchestrator(std::move(ev));
                 }
                 if (modifyScheme.GetCreateSecret().HasValueParamName()) {
                     const auto paramValue = ResolveSecretValueFromParam(
@@ -705,7 +705,7 @@ public:
                 auto modifyScheme = schemeOp.GetAlterSecret();
                 if (modifyScheme.GetAlterSecret().HasIamDelegation()) {
                     ev->Record.MutableTransaction()->MutableModifyScheme()->CopyFrom(modifyScheme);
-                    return StartIamDelegationSecretOrchestrator(std::move(ev), &CreateIamDelegationSecretAlterer);
+                    return StartIamDelegationSecretOrchestrator(std::move(ev));
                 }
                 if (modifyScheme.GetAlterSecret().HasValueParamName()) {
                     const auto paramValue = ResolveSecretValueFromParam(
@@ -788,7 +788,7 @@ public:
         Become(&TKqpSchemeExecuter::ExecuteState);
     }
 
-    void StartIamDelegationSecretOrchestrator(THolder<TEvTxUserProxy::TEvProposeTransaction> ev, IActor* (*createOrchestrator)(TIamDelegationSecretOperation)) {
+    void StartIamDelegationSecretOrchestrator(THolder<TEvTxUserProxy::TEvProposeTransaction> ev) {
         if (!AppData()->FeatureFlags.GetEnableIamDelegationSecrets()) {
             return ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                 NYql::TIssue("IAM delegation secrets are disabled. Please contact your system administrator to enable it"));
@@ -803,7 +803,7 @@ public:
         const auto operationType = ev->Record.GetTransaction().GetModifyScheme().GetOperationType();
 
         auto promise = NewPromise<IKqpGateway::TGenericResult>();
-        IamDelegationOrchestratorId = RegisterWithSameMailbox(createOrchestrator({
+        IamDelegationOrchestratorId = RegisterWithSameMailbox(CreateIamDelegationSecretOrchestrator({
             .Request = std::move(ev),
             .Database = Database,
             .UserToken = UserToken,

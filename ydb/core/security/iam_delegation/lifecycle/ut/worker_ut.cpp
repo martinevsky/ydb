@@ -528,6 +528,39 @@ Y_UNIT_TEST_SUITE(IamDelegationRecoveryWorker) {
         UNIT_ASSERT_VALUES_EQUAL(f.SubmissionCount, 1);
     }
 
+    Y_UNIT_TEST(AcceptedSetupReceiptSurvivesUnavailableTablet) {
+        TWorkerFixture f;
+        f.Tablet.Call(RegisterRequest(DatabaseIdentity()));
+        auto stage = StageCreateRequest();
+        stage.MutableStage()->SetSubjectId("original-cloud-subject");
+        const auto staged = f.Tablet.Call(std::move(stage)).GetDelegation();
+        const auto bound = f.Tablet.Call(BindRequest(staged)).GetDelegation();
+        f.Start();
+        auto describe = f.Take(f.Descriptions);
+        f.ReplySchema(*describe, TWorkerFixture::MatchingSchema(bound));
+        auto submit = f.Take(f.Submissions);
+        UNIT_ASSERT(submit->Get<TEvIamDelegation::TEvSubmitDelegationOperation>()->Kind == EDelegationOperationKind::Setup);
+
+        const auto claims = f.Claims;
+        {
+            TSetupResultOutage outage(f.Runtime, f.Tablet.TabletActor());
+            f.ReplyIam(*submit, EDelegationOperationOutcome::Accepted, "returned-setup-id");
+            f.Until([&] { return outage.RejectedWriteAndRead() && f.Claims > claims; });
+            f.Stop();
+            f.Tablet.Call(DropRequest(GetSecret(f.Tablet))); // change the delegation revision during the outage
+        }
+        f.Until([&] { return f.LastDelegations["create-1"].GetSetupOperationId() == "returned-setup-id"; });
+        f.Tablet.Reboot();
+        f.Start();
+        auto poll = f.Take(f.Polls);
+        UNIT_ASSERT_VALUES_EQUAL(poll->Get<TEvIamDelegation::TEvPollDelegationOperation>()->OperationId, "returned-setup-id");
+        f.ReplyIam(*poll, EDelegationOperationOutcome::Failed, "returned-setup-id");
+        f.WaitState("create-1", NProto::CANCELLED);
+        UNIT_ASSERT_VALUES_EQUAL(GetDelegation(f.Tablet, "create-1").GetSetupState(), NProto::SETUP_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(f.SubmissionCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.PollCount, 1);
+    }
+
     Y_UNIT_TEST(SetupStartRaceAndUnknownOutcomeNeverResubmit) {
         TWorkerFixture f;
         f.Tablet.Call(RegisterRequest(DatabaseIdentity()));
@@ -554,25 +587,67 @@ Y_UNIT_TEST_SUITE(IamDelegationRecoveryWorker) {
         UNIT_ASSERT_VALUES_EQUAL(GetDelegation(f.Tablet, "create-1").GetSetupState(), NProto::SETUP_UNKNOWN);
     }
 
-    Y_UNIT_TEST(LateReplyCannotCompleteNewerRevocationClaim) {
+    Y_UNIT_TEST(SuccessAcknowledgementHeldUntilLeaseTakeoverIsRejected) {
         TWorkerFixture f;
         CreateActive(f.Tablet);
         f.Tablet.Call(DropRequest(GetSecret(f.Tablet)));
         f.Start();
-        auto submit = f.Take(f.Submissions);
+        const auto submit = f.Take(f.Submissions);
         const auto original = GetDelegation(f.Tablet, "create-1");
-        f.Tablet.AdvanceTime(TDuration::Minutes(2));
+        TEvIamDelegationTablet::TEvRequest::TPtr held;
+        auto intercept = f.Runtime.AddObserver<TEvIamDelegationTablet::TEvRequest>([&](auto& event) {
+            if (event->GetRecipientRewrite() == f.Tablet.TabletActor() && event->Get()->Record.HasFinishRevocation()) {
+                held.Reset(event.Release());
+            }
+        });
+        f.ReplyIam(*submit, EDelegationOperationOutcome::Succeeded, "completed-before-takeover");
+        f.Until([&] { return bool(held); });
+        intercept.Remove();
+        const auto& finish = held->Get()->Record.GetFinishRevocation();
+        UNIT_ASSERT_VALUES_EQUAL(finish.GetOutcome(), NProto::REVOKE_SUCCEEDED);
+        UNIT_ASSERT_VALUES_EQUAL(finish.GetRevokeOperationId(), "completed-before-takeover");
+        UNIT_ASSERT_VALUES_EQUAL(finish.GetClaim().SerializeAsString(), original.GetClaim().SerializeAsString());
+
+        f.Stop();
+        f.Runtime.UpdateCurrentTime(TInstant::MicroSeconds(original.GetClaim().GetDeadlineUs()));
         const auto replacement = f.Tablet.Call(ClaimRequest("replacement-worker", 1)).GetDelegations(0);
         UNIT_ASSERT_VALUES_EQUAL(replacement.GetClaim().GetAttempt(), original.GetClaim().GetAttempt() + 1);
-        f.ReplyIam(*submit, EDelegationOperationOutcome::Succeeded, "late-revoke");
-        // The worker's 30s request timeout may already have finished the old claim;
-        // either way the tablet must retain the replacement worker's claim unchanged.
-        f.Until([&] { return f.StaleFinishes >= 1; });
-        UNIT_ASSERT_VALUES_EQUAL(GetDelegation(f.Tablet, "create-1").GetClaim().SerializeAsString(),
-            replacement.GetClaim().SerializeAsString());
-        UNIT_ASSERT_VALUES_EQUAL(GetDelegation(f.Tablet, "create-1").GetState(), NProto::REVOKING);
+        // Deliver that exact worker command over the test pipe so its reply is observable after the worker stops.
+        f.Tablet.Call(held->Get()->Record, NProto::STALE_CLAIM);
+        UNIT_ASSERT_VALUES_EQUAL(GetDelegation(f.Tablet, "create-1").SerializeAsString(), replacement.SerializeAsString());
         f.Tablet.Call(FinishRequest(replacement));
         UNIT_ASSERT_VALUES_EQUAL(GetDelegation(f.Tablet, "create-1").GetState(), NProto::REVOKED);
+    }
+
+    Y_UNIT_TEST(TimedOutRevokeIgnoresSuccessWhileNextAttemptIsWaiting) {
+        TWorkerFixture f;
+        CreateActive(f.Tablet);
+        f.Tablet.Call(DropRequest(GetSecret(f.Tablet)));
+        f.Start();
+        const auto first = f.Take(f.Submissions);
+        const auto original = GetDelegation(f.Tablet, "create-1");
+        // Holding the first IAM reply lets its timeout produce RETRY and the worker acquire a fresh lease.
+        const auto second = f.Take(f.Submissions);
+        const auto replacement = GetDelegation(f.Tablet, "create-1");
+        UNIT_ASSERT_VALUES_EQUAL(replacement.GetClaim().GetAttempt(), original.GetClaim().GetAttempt() + 1);
+        f.ReplyIam(*first, EDelegationOperationOutcome::Succeeded, "late-success");
+        f.ReplyIam(*second, EDelegationOperationOutcome::Succeeded, "current-success");
+        f.WaitState("create-1", NProto::REVOKED);
+
+        TVector<NProto::TFinishRevocationRequest> finishes;
+        for (const auto& command : f.Commands) {
+            if (command.HasFinishRevocation()) {
+                finishes.push_back(command.GetFinishRevocation());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(finishes.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(finishes[0].GetClaim().SerializeAsString(), original.GetClaim().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(finishes[0].GetOutcome(), NProto::REVOKE_RETRY);
+        UNIT_ASSERT_VALUES_EQUAL(finishes[0].GetRetryReason(), NProto::REVOKE_RETRY_FAILURE);
+        UNIT_ASSERT(finishes[0].GetRevokeOperationId().empty());
+        UNIT_ASSERT_VALUES_EQUAL(finishes[1].GetClaim().SerializeAsString(), replacement.GetClaim().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(finishes[1].GetOutcome(), NProto::REVOKE_SUCCEEDED);
+        UNIT_ASSERT_VALUES_EQUAL(finishes[1].GetRevokeOperationId(), "current-success");
     }
 
     Y_UNIT_TEST(FailedCreateRemainsDiscoverableUntilSchemaDropReleasesName) {

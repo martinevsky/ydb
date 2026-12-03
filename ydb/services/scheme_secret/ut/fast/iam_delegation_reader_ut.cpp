@@ -24,7 +24,7 @@ struct TReadFixture {
     TReference Reference;
     bool SchemaExists = true;
     bool AccessAllowed = true;
-    ui64 SchemaLocalId = 42;
+    THashMap<TString, TReference> AdditionalSchemaReferences;
     ui32 MintCalls = 0;
     TInstant UsableUntil;
     TActorId HeldRecipient;
@@ -60,33 +60,42 @@ struct TReadFixture {
         }
         void HandleSchema(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr& ev) {
             auto request = std::move(ev->Get()->Request);
-            UNIT_ASSERT_VALUES_EQUAL(request->ResultSet.size(), 1);
-            auto& entry = request->ResultSet.front();
-            UNIT_ASSERT(entry.SyncVersion);
-            UNIT_ASSERT_VALUES_EQUAL(entry.Access, ui32(NACLib::SelectRow));
             UNIT_ASSERT(request->UserToken);
             UNIT_ASSERT_VALUES_EQUAL(request->UserToken->GetUserSID(), "reader");
-            if (!Fixture.AccessAllowed) {
-                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied;
-            } else if (!Fixture.SchemaExists) {
-                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown;
-            } else {
-                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
-                entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindSecret;
-                auto self = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo>();
-                self->Info.SetSchemeshardId(100);
-                self->Info.SetPathId(Fixture.SchemaLocalId);
-                entry.Self = self;
-                auto secret = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TSecretInfo>();
-                auto* locator = secret->Description.MutableIamDelegation();
-                locator->SetTabletId(Fixture.Reference.TabletId);
-                locator->SetDatabaseIncarnation(Fixture.Reference.DatabaseIncarnation);
-                locator->SetCreateOperationId(Fixture.Reference.CreateOperationId);
-                entry.SecretInfo = secret;
+            for (auto& entry : request->ResultSet) {
+                FillSchemaEntry(entry);
             }
             Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()), 0, ev->Cookie);
         }
     private:
+        void FillSchemaEntry(NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+            UNIT_ASSERT(entry.SyncVersion);
+            UNIT_ASSERT_VALUES_EQUAL(entry.Access, ui32(NACLib::SelectRow));
+            if (!Fixture.AccessAllowed) {
+                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied;
+                return;
+            }
+            if (!Fixture.SchemaExists) {
+                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown;
+                return;
+            }
+            const auto found = Fixture.AdditionalSchemaReferences.find(CanonizePath(entry.Path));
+            const auto& reference = found == Fixture.AdditionalSchemaReferences.end()
+                ? Fixture.Reference : found->second;
+            entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
+            entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindSecret;
+            auto self = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo>();
+            self->Info.SetSchemeshardId(reference.PathOwnerId);
+            self->Info.SetPathId(reference.PathLocalId);
+            entry.Self = self;
+            auto secret = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TSecretInfo>();
+            auto* locator = secret->Description.MutableIamDelegation();
+            locator->SetTabletId(reference.TabletId);
+            locator->SetDatabaseIncarnation(reference.DatabaseIncarnation);
+            locator->SetCreateOperationId(reference.CreateOperationId);
+            entry.SecretInfo = secret;
+        }
+
         TReadFixture& Fixture;
     };
 
@@ -152,7 +161,7 @@ struct TReadFixture {
     }
 
     NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription> StartThroughService(
-            TDescribeSecretSettings settings = {}) {
+            TDescribeSecretSettings settings = {}, TVector<TString> paths = {"/Root/database/secret"}) {
         auto& runtime = Context.GetRuntime();
         runtime.GetAppData(0).FeatureFlags.SetEnableIamDelegationSecrets(true);
         const auto service = runtime.Register(new TDescribeSchemaSecretsService());
@@ -161,7 +170,7 @@ struct TReadFixture {
         runtime.Send(new IEventHandle(service, runtime.AllocateEdgeActor(),
             new TDescribeSchemaSecretsService::TEvResolveSecret(
                 MakeIntrusive<NACLib::TUserToken>("reader", TVector<TString>{"readers"}),
-                "/Root/database", {"/Root/database/secret"}, promise, std::move(settings))), 0, true);
+                "/Root/database", paths, promise, std::move(settings))), 0, true);
         return promise.GetFuture();
     }
 
@@ -684,6 +693,56 @@ Y_UNIT_TEST_SUITE(IamDelegationSecretReader) {
         UNIT_ASSERT_STRING_CONTAINS(result->Issues.ToString(), "expired during authorization");
     }
 
+    Y_UNIT_TEST(BatchRejectsEarlierTokenExactlyAtItsUsableDeadline) {
+        TReadFixture fixture;
+        auto& runtime = fixture.Context.GetRuntime();
+        const TString firstPath = "/Root/database/secret";
+        const TString secondPath = "/Root/database/other";
+        auto binding = Binding("other-referrer");
+        binding.SetServiceAccountId("second-account");
+        auto other = fixture.Context.Call(StageCreateRequest("create-other", binding,
+            secondPath, "database-incarnation-1", 11)).GetDelegation();
+        other = fixture.Context.Call(BindRequest(other, SecretIdentity(43))).GetDelegation();
+        other = CompleteSetup(fixture.Context, other).GetDelegation();
+        fixture.Context.Call(PromoteRequest(other, GetSecret(fixture.Context, SecretIdentity(43)).GetRevision()));
+        fixture.AdditionalSchemaReferences[secondPath] = {
+            TTestContext::TabletId, "database-incarnation-1", "create-other", 100, 43};
+
+        fixture.UsableUntil = runtime.GetCurrentTime() + TDuration::Seconds(10);
+        THolder<IEventHandle> secondMint;
+        auto tokens = runtime.AddObserver<NIamDelegation::TEvIamDelegation::TEvGetTokenResult>([&](auto& event) {
+            if (event->Get()->Key.ServiceAccountId == "second-account") {
+                event->Get()->UsableUntil += TDuration::Hours(1);
+                event->Get()->ExpiresAt += TDuration::Hours(1);
+                secondMint.Reset(event.Release());
+            }
+        });
+        bool firstAuthorized = false;
+        auto schemas = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& event) {
+            const auto& entries = event->Get()->Request->ResultSet;
+            if (entries.size() == 1 && CanonizePath(entries.front().Path) == firstPath) {
+                firstAuthorized = true;
+            }
+        });
+
+        auto batch = fixture.StartThroughService({}, {firstPath, secondPath});
+        fixture.Until([&] { return firstAuthorized && secondMint; });
+        runtime.SimulateSleep(TDuration::MilliSeconds(1)); // let the authorized read finish
+        UNIT_ASSERT(!batch.HasValue());
+        UNIT_ASSERT(runtime.GetCurrentTime() < fixture.UsableUntil);
+        tokens.Remove();
+        runtime.AdvanceCurrentTime(fixture.UsableUntil - runtime.GetCurrentTime());
+        runtime.Send(secondMint.Release(), 0, true);
+        fixture.Until([&] { return batch.HasValue(); });
+        const auto& result = batch.GetValue();
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentTime(), fixture.UsableUntil);
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "expired before the secret batch completed");
+        UNIT_ASSERT(result.SecretValues.empty());
+        UNIT_ASSERT(result.References.empty());
+        UNIT_ASSERT(result.UsableUntil.empty());
+    }
+
     Y_UNIT_TEST(SecretServiceRetriesEveryTransientMintStatusWithCallerPolicy) {
         for (const auto status : {Ydb::StatusIds::UNAVAILABLE, Ydb::StatusIds::TIMEOUT,
                 Ydb::StatusIds::OVERLOADED, Ydb::StatusIds::INTERNAL_ERROR}) {
@@ -780,7 +839,8 @@ Y_UNIT_TEST_SUITE(IamDelegationSecretReader) {
 
     Y_UNIT_TEST(ReusedSchemaPathCannotReuseOldAuthorization) {
         TReadFixture fixture;
-        fixture.SchemaLocalId = 43;
+        fixture.AdditionalSchemaReferences["/Root/database/secret"] = fixture.Reference;
+        fixture.AdditionalSchemaReferences["/Root/database/secret"].PathLocalId = 43;
         UNIT_ASSERT_VALUES_EQUAL(fixture.FinishRead(fixture.StartRead())->Status, Ydb::StatusIds::NOT_FOUND);
     }
 
