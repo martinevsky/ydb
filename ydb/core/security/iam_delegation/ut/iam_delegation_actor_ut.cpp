@@ -529,6 +529,38 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
 }
 
 Y_UNIT_TEST_SUITE(IamSharedRetries) {
+    Y_UNIT_TEST(FreshRevokeProbesWhileOlderSetupTimesOutBeforeDispatch) {
+        TFixture f;
+        f.Update();
+        // The ninth failure gives us a 34–42.5 second cooldown.
+        for (size_t i = 0; i < 9; ++i) {
+            f.Setup();
+            auto request = f.Take(f.Setups);
+            f.Reply<TControl::TEvSetupDelegationResponse>(*request, false, grpc::StatusCode::UNAVAILABLE);
+            f.Result(Ydb::StatusIds::UNAVAILABLE);
+        }
+
+        const auto setupDeadline = f.Now() + TIamDelegationSettings::RequestRetryTimeout;
+        f.Setup(44);
+        f.Runtime.SimulateSleep(TDuration::Seconds(30));
+        f.Revoke(45);
+        f.Runtime.SimulateSleep(TDuration::MicroSeconds(1));
+        // A delayed mailbox observes the cooldown just before the older setup expires.
+        f.Runtime.AdvanceCurrentTime(setupDeadline - f.Now() - TDuration::MilliSeconds(100));
+        f.Until([&] { return !f.Setups.empty() || !f.Revokes.empty(); });
+        UNIT_ASSERT_C(f.Setups.empty(), "The older setup dispatched a mutation with only 100ms left");
+        auto revoke = f.Take(f.Revokes);
+        UNIT_ASSERT_VALUES_EQUAL(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Deadline,
+            f.Now() + TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
+
+        const auto expired = f.Result(Ydb::StatusIds::TIMEOUT, 44);
+        UNIT_ASSERT_VALUES_EQUAL(expired.Time, setupDeadline);
+        UNIT_ASSERT_STRING_CONTAINS(expired.Result.Issues.ToOneLineString(), "before dispatch");
+        f.Reply<TControl::TEvRevokeDelegationResponse>(*revoke);
+        f.Result(Ydb::StatusIds::SUCCESS, 45);
+        UNIT_ASSERT(f.Setups.empty());
+    }
+
     Y_UNIT_TEST(SetupFailureDelaysRevokeAndPollWithOneRecoveryCall) {
         TFixture f;
         f.BeginPolling();
