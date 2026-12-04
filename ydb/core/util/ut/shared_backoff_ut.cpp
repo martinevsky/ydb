@@ -51,14 +51,15 @@ Y_UNIT_TEST_SUITE(SharedBackoff) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(ExpiredProbesAdvanceBackoffOnce, OutcomeFirst) {
-        const auto reservation = TDuration::Seconds(10);
+    Y_UNIT_TEST_QUAD(ExpiredProbesAdvanceBackoffOnce, OutcomeFirst, CallerLimited) {
+        const auto reservation = CallerLimited ? TDuration::MilliSeconds(25) : TDuration::Seconds(10);
         TSharedBackoff gate(TDuration::Seconds(1), TDuration::Seconds(3));
         gate.OnFailure(0, TMonotonic::Seconds(100));
         // The first failure used the first 1s slot of the standard backoff sequence.
         for (const ui64 delayMs : {1000, 2000, 3000, 3000}) {
             const auto admittedAt = gate.GetNextAllowedAt();
-            const auto probe = gate.TryAcquire(admittedAt, reservation);
+            const auto probe = gate.TryAcquire(admittedAt, reservation, CallerLimited ?
+                TSharedBackoff::EProbeExpiry::CallerDeadline : TSharedBackoff::EProbeExpiry::RequestTimeout);
             UNIT_ASSERT(probe);
             const auto expiry = admittedAt + reservation;
             UNIT_ASSERT(!gate.TryAcquire(expiry - TDuration::MicroSeconds(1), reservation));
