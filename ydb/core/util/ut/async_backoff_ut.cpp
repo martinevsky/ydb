@@ -557,6 +557,31 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
 
+    Y_UNIT_TEST(SaturatedProbeDeadlineWaitsForAnOutcomeWithoutATimer) {
+        TFixture f;
+        f.FailNewCall();
+        f.Wait(TDuration::Max() - TDuration::MicroSeconds(1));
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), TMonotonic::Max());
+        const auto wakeups = f.ScheduledWakeups;
+        f.Wait();
+        UNIT_ASSERT_VALUES_EQUAL(f.ScheduledWakeups, wakeups);
+
+        // A finite caller deadline still needs its own wakeup.
+        const auto finite = f.Runtime.GetCurrentMonotonicTime() + TDuration::Seconds(1);
+        bool expired = false;
+        f.Actor.RunAsync([&]() -> async<void> {
+            UNIT_ASSERT_EXCEPTION((co_await f.Backoff.Wait(TFixture::RequestTimeout, finite)).ReleaseUnused(),
+                TAsyncBackoff::TWaitTimeout);
+            expired = true;
+        });
+        f.AdvanceTo(finite);
+        UNIT_ASSERT(expired);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        f.Actor.RunSync([&] { f.Take().OnSuccess(); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
+    }
+
     Y_UNIT_TEST(CallerExpiresBetweenSchedulerTicks) {
         TFixture f;
         const auto deadline = f.Runtime.GetCurrentMonotonicTime() + TDuration::MicroSeconds(1);
