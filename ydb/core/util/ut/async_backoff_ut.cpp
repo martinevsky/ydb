@@ -33,6 +33,15 @@ struct TBackoffActor : TAsyncTestActor {
     {}
 };
 
+struct TBackoffTestRuntime : TAsyncTestActorRuntime {
+    void AdvanceWithoutPublishing(TDuration delta) {
+        const auto published = GetActorSystem(0)->Monotonic();
+        AdvanceCurrentTime(delta);
+        // Keep the worker's scheduler sample at its previous tick.
+        AtomicStore(GetRawNode(0)->ActorSystemMonotonic, published.MicroSeconds());
+    }
+};
+
 struct TFixture {
     static constexpr TDuration RequestTimeout = TDuration::Seconds(10);
 
@@ -41,7 +50,7 @@ struct TFixture {
     size_t Admitted = 0;
     size_t ScheduledWakeups = 0;
     TAsyncTestActor::TState State;
-    TAsyncTestActorRuntime Runtime;
+    TBackoffTestRuntime Runtime;
     TBackoffActor* const Owner;
     TAsyncBackoff& Backoff = Owner->Backoff;
     TAsyncTestActorRuntime::TAsyncActorOperations Actor;
@@ -546,6 +555,40 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+    }
+
+    Y_UNIT_TEST(CallerExpiresBetweenSchedulerTicks) {
+        TFixture f;
+        const auto deadline = f.Runtime.GetCurrentMonotonicTime() + TDuration::MicroSeconds(1);
+        f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
+        bool timedOut = false;
+        f.Actor.RunAsync([&]() -> async<void> {
+            try {
+                (co_await f.Backoff.Wait(TFixture::RequestTimeout, deadline)).ReleaseUnused();
+            } catch (const TAsyncBackoff::TWaitTimeout&) {
+                timedOut = true;
+            }
+        });
+        UNIT_ASSERT(timedOut);
+    }
+
+    Y_UNIT_TEST(ProbeSuccessBetweenSchedulerTicksPreservesCooldown) {
+        TFixture f;
+        f.FailNewCall();
+        f.Wait();
+        f.Wait();
+        f.Wait();
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        const auto expiry = f.Pending.front().GetDeadline();
+        f.AdvanceTo(expiry - TDuration::MicroSeconds(1));
+        f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
+        f.Actor.RunSync([&] { f.Take().OnSuccess(); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        const auto retryAt = f.Backoff.GetNextAllowedAt();
+        UNIT_ASSERT_GT(retryAt, expiry);
+        f.AdvanceTo(retryAt);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
     }
 
     Y_UNIT_TEST(ExpiredDeadlineThrowsBeforeAdmittingAHealthyCall) {
