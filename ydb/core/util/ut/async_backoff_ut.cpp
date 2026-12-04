@@ -7,6 +7,7 @@
 #include <util/generic/deque.h>
 #include <util/generic/scope.h>
 #include <util/system/platform.h>
+#include <util/system/event.h>
 
 #include <type_traits>
 #include <utility>
@@ -557,6 +558,26 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+    }
+
+    Y_UNIT_TEST(RealSchedulerDeliversARecoveryProbeAfterCooldown) {
+        TManualEvent done;
+        TAsyncTestActor::TState state;
+        bool onTime = false;
+        TTestActorRuntimeBase runtime(1, true);
+        runtime.Initialize();
+        runtime.Register(new TAsyncTestActor(state, [&](auto*) -> async<void> {
+            TAsyncBackoff backoff(TDuration::MilliSeconds(20), TDuration::MilliSeconds(20));
+            (co_await backoff.Wait(TDuration::Seconds(1))).OnError();
+            const auto due = backoff.GetNextAllowedAt();
+            auto admission = co_await backoff.Wait(TDuration::Seconds(1));
+            const auto observed = TMonotonic::Now();
+            onTime = observed >= due && observed < admission.GetDeadline();
+            admission.OnSuccess();
+            done.Signal();
+        }));
+        UNIT_ASSERT(done.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT(onTime);
     }
 
     Y_UNIT_TEST(SaturatedProbeDeadlineWaitsForAnOutcomeWithoutATimer) {
