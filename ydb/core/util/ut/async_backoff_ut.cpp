@@ -326,24 +326,31 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         }
     }
 
-    Y_UNIT_TEST(CancellingTheTimerWaiterTransfersTheWakeup) {
+    Y_UNIT_TEST(CancellingWaitersReusesTheScheduledCooldownWakeup) {
         TFixture f;
         f.FailNewCall();
-        TAsyncCancellationScope cancel;
-        bool cancelled = false;
-        f.Actor.RunAsync([&]() -> async<void> {
-            cancelled = !(co_await cancel.Wrap([&]() -> async<void> {
-                auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
-                admission.ReleaseUnused();
-                UNIT_FAIL("cancelled waiter was admitted");
-            }));
-        });
+        TAsyncCancellationScope callers[32];
+        size_t cancelled = 0;
+        for (auto& scope : callers) {
+            f.Actor.RunAsync([&]() -> async<void> {
+                if (!(co_await scope.Wrap([&]() -> async<void> {
+                    auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
+                    admission.ReleaseUnused();
+                    UNIT_FAIL("cancelled waiter was admitted");
+                }))) {
+                    ++cancelled;
+                }
+            });
+        }
         f.Wait();
-        f.Actor.RunSync([&] { cancel.Cancel(); });
-        UNIT_ASSERT(cancelled);
+        for (auto& scope : callers) {
+            f.Actor.RunSync([&] { scope.Cancel(); });
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cancelled, 32u);
+        UNIT_ASSERT_VALUES_EQUAL(f.ScheduledWakeups, 1u);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
 
     Y_UNIT_TEST(CancelAfterNotificationHandsReservationToSurvivor) {
